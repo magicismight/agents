@@ -10,6 +10,7 @@
 
 import type { ChatTransport, UIMessage, UIMessageChunk } from "ai";
 import { nanoid } from "nanoid";
+import { ReplayChunkBuffer } from "./replay-buffer";
 import { MessageType, type OutgoingMessage } from "./wire-types";
 
 /**
@@ -619,6 +620,7 @@ export class WebSocketChatTransport<
     return new ReadableStream<UIMessageChunk>({
       start(controller) {
         readerController = controller;
+        const replayBuffer = new ReplayChunkBuffer();
         let timeout: ReturnType<typeof setTimeout> | undefined;
 
         const onResumeNone = () => {
@@ -679,21 +681,48 @@ export class WebSocketChatTransport<
             }
 
             if (data.error) {
+              // An errored turn's resume replays its partial content before
+              // the terminal error frame (#1575). controller.error() would
+              // discard the still-queued batch, so deliver the error as a UI
+              // chunk behind it — useChat's onError rethrows it into the same
+              // terminal-error path.
+              const error = new Error(data.body || "Stream error");
               finish(
-                () => controller.error(new Error(data.body || "Stream error")),
+                () => {
+                  if (replayBuffer.isEmpty) {
+                    controller.error(error);
+                  } else {
+                    replayBuffer.flush(controller);
+                    controller.enqueue({
+                      type: "error",
+                      errorText: error.message
+                    });
+                    controller.close();
+                  }
+                },
                 onResume,
                 onResumeNone
               );
               return;
             }
 
+            // Buffer the replayed burst and apply it as one compact batch at
+            // the replay boundary instead of re-streaming it chunk-by-chunk
+            // (#1913 — see ReplayChunkBuffer).
             if (data.body?.trim()) {
               try {
                 const chunk = JSON.parse(data.body) as UIMessageChunk;
-                controller.enqueue(chunk);
+                if (data.replay && !data.done && !data.replayComplete) {
+                  replayBuffer.push(chunk);
+                } else {
+                  replayBuffer.flush(controller);
+                  controller.enqueue(chunk);
+                }
               } catch {
                 // Skip malformed chunk bodies
               }
+            } else if (!data.replay || data.replayComplete || data.done) {
+              replayBuffer.flush(controller);
             }
 
             if (data.done) {
@@ -787,6 +816,7 @@ export class WebSocketChatTransport<
     return new ReadableStream<UIMessageChunk>({
       start(controller) {
         streamController = controller;
+        const replayBuffer = new ReplayChunkBuffer();
 
         const onMessage = (event: MessageEvent) => {
           try {
@@ -798,20 +828,44 @@ export class WebSocketChatTransport<
             if (data.id !== requestId) return;
 
             if (data.error) {
-              finish(() =>
-                controller.error(new Error(data.body || "Stream error"))
-              );
+              // An errored turn's resume replays its partial content before
+              // the terminal error frame (#1575). controller.error() would
+              // discard the still-queued batch, so deliver the error as a UI
+              // chunk behind it — useChat's onError rethrows it into the same
+              // terminal-error path.
+              const error = new Error(data.body || "Stream error");
+              finish(() => {
+                if (replayBuffer.isEmpty) {
+                  controller.error(error);
+                } else {
+                  replayBuffer.flush(controller);
+                  controller.enqueue({
+                    type: "error",
+                    errorText: error.message
+                  });
+                  controller.close();
+                }
+              });
               return;
             }
 
-            // Parse and enqueue the chunk
+            // Buffer the replayed burst and apply it as one compact batch at
+            // the replay boundary instead of re-streaming it chunk-by-chunk
+            // (#1913 — see ReplayChunkBuffer).
             if (data.body?.trim()) {
               try {
                 const chunk = JSON.parse(data.body) as UIMessageChunk;
-                controller.enqueue(chunk);
+                if (data.replay && !data.done && !data.replayComplete) {
+                  replayBuffer.push(chunk);
+                } else {
+                  replayBuffer.flush(controller);
+                  controller.enqueue(chunk);
+                }
               } catch {
                 // Skip malformed chunk bodies
               }
+            } else if (!data.replay || data.replayComplete || data.done) {
+              replayBuffer.flush(controller);
             }
 
             if (data.done) {
