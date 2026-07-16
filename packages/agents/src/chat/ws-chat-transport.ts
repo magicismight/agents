@@ -10,6 +10,7 @@
 
 import type { ChatTransport, UIMessage, UIMessageChunk } from "ai";
 import { nanoid } from "nanoid";
+import { ReplayChunkBuffer } from "./replay-buffer";
 import { MessageType, type OutgoingMessage } from "./wire-types";
 
 /**
@@ -619,6 +620,7 @@ export class WebSocketChatTransport<
     return new ReadableStream<UIMessageChunk>({
       start(controller) {
         readerController = controller;
+        const replayBuffer = new ReplayChunkBuffer();
         let timeout: ReturnType<typeof setTimeout> | undefined;
 
         const onResumeNone = () => {
@@ -687,13 +689,23 @@ export class WebSocketChatTransport<
               return;
             }
 
+            // Buffer the replayed burst and apply it as one compact batch at
+            // the replay boundary instead of re-streaming it chunk-by-chunk
+            // (#1913 — see ReplayChunkBuffer).
             if (data.body?.trim()) {
               try {
                 const chunk = JSON.parse(data.body) as UIMessageChunk;
-                controller.enqueue(chunk);
+                if (data.replay && !data.done && !data.replayComplete) {
+                  replayBuffer.push(chunk);
+                } else {
+                  replayBuffer.flush(controller);
+                  controller.enqueue(chunk);
+                }
               } catch {
                 // Skip malformed chunk bodies
               }
+            } else if (!data.replay || data.replayComplete || data.done) {
+              replayBuffer.flush(controller);
             }
 
             if (data.done) {
@@ -787,6 +799,7 @@ export class WebSocketChatTransport<
     return new ReadableStream<UIMessageChunk>({
       start(controller) {
         streamController = controller;
+        const replayBuffer = new ReplayChunkBuffer();
 
         const onMessage = (event: MessageEvent) => {
           try {
@@ -804,14 +817,23 @@ export class WebSocketChatTransport<
               return;
             }
 
-            // Parse and enqueue the chunk
+            // Buffer the replayed burst and apply it as one compact batch at
+            // the replay boundary instead of re-streaming it chunk-by-chunk
+            // (#1913 — see ReplayChunkBuffer).
             if (data.body?.trim()) {
               try {
                 const chunk = JSON.parse(data.body) as UIMessageChunk;
-                controller.enqueue(chunk);
+                if (data.replay && !data.done && !data.replayComplete) {
+                  replayBuffer.push(chunk);
+                } else {
+                  replayBuffer.flush(controller);
+                  controller.enqueue(chunk);
+                }
               } catch {
                 // Skip malformed chunk bodies
               }
+            } else if (!data.replay || data.replayComplete || data.done) {
+              replayBuffer.flush(controller);
             }
 
             if (data.done) {
